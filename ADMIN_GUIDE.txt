@@ -1,4 +1,4 @@
-STATE ISSUE 3.3.2 — ADMINISTRATOR GUIDE
+STATE ISSUE 3.4.0 — ADMINISTRATOR GUIDE
 ========================================
 
 New requests are assigned unique request and item-line numbers by the shared
@@ -120,6 +120,9 @@ the browser does not stop the service. To check or control it, open Services
 - Host: open the app with START_STATE_ISSUE.bat.
 - Workstations: connect to the host network/VPN, then use OPEN_STATE_ISSUE.bat.
 - Confirm the app's save/connection status before relying on a change.
+- Changes to different records save together when staff work at the same time.
+  If two people change the same record, the later save is rejected; reload that
+  record, review the saved version, and re-enter the intended change.
 - Review Dashboard / Today's Changes and Setup / Recent Changes as appropriate.
 - The active change log is automatically cleaned up after seven days. Database
   backups may contain older log entries until those backups expire.

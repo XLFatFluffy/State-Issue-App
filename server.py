@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-State Issue server, version 3.3.2
+State Issue server, version 3.4.0
 - Python standard library only (Python 3.8 or newer)
 - SQLite database with a schema version and a migration step
 - Serves the State Issue web application to computers on the local network
@@ -16,8 +16,8 @@ Set STATE_ISSUE_DATA to put the database and backups in another folder.
 import http.server, socketserver, sqlite3, json, os, socket, webbrowser, threading, time, datetime
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "3.3.2"
-SCHEMA_VERSION = 3
+APP_VERSION = "3.4.0"
+SCHEMA_VERSION = 4
 AUDIT_KEEP_DAYS = 7
 # Keep program files separate from the database location so the server can
 # continue using a chosen data folder without moving the application itself.
@@ -42,13 +42,164 @@ TRACKED = [
     ("messages", "work queue items"), ("comments", "comments"),
     ("feedback", "feedback reports"),
 ]
+# Collections whose records are editable and carry a per-record `rev`.
+RECORD_COLLECTIONS = (
+    "inmates", "requests", "requestItems", "issues", "txns", "reminders",
+    "inventoryChecks", "messages", "comments", "feedback", "items",
+)
+# seq_counter key used by fixup_state for each record collection.
+COLLECTION_SEQ_KEY = {
+    "inmates": "inmate", "requests": "request", "requestItems": "ri",
+    "issues": "issue", "txns": "txn", "reminders": "reminder",
+    "inventoryChecks": "inventoryCheck", "messages": "message",
+    "comments": "comment", "feedback": "feedback", "items": "item",
+}
+# ID prefix used to build record IDs for each collection.
+RECORD_PREFIXES = {
+    "inmates": "i", "requests": "R", "requestItems": "RI", "issues": "I",
+    "txns": "T", "reminders": "RM", "inventoryChecks": "IC", "messages": "M",
+    "comments": "C", "feedback": "F", "items": "item",
+}
 
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
+def _record_rev_key(collection, record_id):
+    return "%s:%s" % (collection, record_id)
+
+def _ensure_record_rev(collection, record, conn=None):
+    """Make sure a record carries a `rev` and that record_rev is in sync."""
+    own = conn is None
+    if own:
+        conn = dbconn()
+    try:
+        rid = record.get("id")
+        if rid is None:
+            return record
+        existing = record.get("rev")
+        if not isinstance(existing, int) or existing < 0:
+            existing = 0
+            record["rev"] = existing
+        row = conn.execute(
+            "SELECT rev FROM record_rev WHERE collection=? AND record_id=?",
+            (collection, rid),
+        ).fetchone()
+        stored = row[0] if row else None
+        if stored is None:
+            conn.execute(
+                "INSERT OR IGNORE INTO record_rev(collection,record_id,rev,updated_at) VALUES(?,?,?,?)",
+                (collection, rid, existing, now()),
+            )
+        elif stored != existing:
+            record["rev"] = stored
+        return record
+    finally:
+        if own:
+            conn.close()
+
+def _backfill_record_revs(conn):
+    """Populate record_rev from the current state blob during migration."""
+    row = conn.execute("SELECT state_json FROM app_state WHERE id=1").fetchone()
+    if not row:
+        return
+    try:
+        state = json.loads(row[0])
+    except Exception:
+        return
+    ts = now()
+    for collection in RECORD_COLLECTIONS:
+        records = state.get(collection, []) if isinstance(state, dict) else None
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            rid = record.get("id")
+            if rid is None:
+                continue
+            rev = record.get("rev")
+            if not isinstance(rev, int) or rev < 0:
+                rev = 0
+                record["rev"] = rev
+            conn.execute(
+                "INSERT OR REPLACE INTO record_rev(collection,record_id,rev,updated_at) VALUES(?,?,?,?)",
+                (collection, rid, rev, ts),
+            )
+
+def record_rev(collection, record_id):
+    """Return the current per-record revision for one record."""
+    c = dbconn()
+    try:
+        row = c.execute(
+            "SELECT rev FROM record_rev WHERE collection=? AND record_id=?",
+            (collection, record_id),
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        c.close()
+
+def _touch_record_rev(conn, collection, record_id, rev, ts=None):
+    """Insert or update the per-record revision inside an open transaction."""
+    if ts is None:
+        ts = now()
+    conn.execute(
+        "INSERT INTO record_rev(collection,record_id,rev,updated_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(collection,record_id) DO UPDATE SET rev=excluded.rev, updated_at=excluded.updated_at",
+        (collection, record_id, rev, ts),
+    )
+
+def next_seq_id(conn, collection):
+    """Atomically allocate the next ID for a collection inside a transaction.
+
+    Uses the same seq_counter table the client's fixup_state relies on, but
+    bumps it under the transaction so two simultaneous creators cannot pick
+    the same ID. The caller is responsible for COMMIT.
+    """
+    key = COLLECTION_SEQ_KEY.get(collection, collection)
+    row = conn.execute("SELECT value FROM seq_counter WHERE key=?", (key,)).fetchone()
+    current = row[0] if row else 0
+    if current <= 0:
+        # Fall back to scanning existing records for the highest numeric ID.
+        prefix = RECORD_PREFIXES.get(collection, "")
+        records = conn.execute(
+            "SELECT state_json FROM app_state WHERE id=1"
+        ).fetchone()
+        max_id = 0
+        if records:
+            try:
+                state = json.loads(records[0])
+            except Exception:
+                state = {}
+            for rec in state.get(collection, []) if isinstance(state, dict) else []:
+                if isinstance(rec, dict):
+                    rid = rec.get("id")
+                    if isinstance(rid, str) and rid.startswith(prefix):
+                        try:
+                            max_id = max(max_id, int(rid[len(prefix):]))
+                        except ValueError:
+                            pass
+        current = max(current, max_id)
+    nxt = current + 1
+    conn.execute(
+        "INSERT OR REPLACE INTO seq_counter(key,value) VALUES(?,?)", (key, nxt)
+    )
+    return "%s%s" % (RECORD_PREFIXES.get(collection, ""), nxt)
+
 def dbconn():
+    """Open a connection with WAL mode, a busy timeout, and autocommit.
+
+    WAL lets readers proceed while a writer is active, which is what two
+    workstations saving different records at the same time needs. The busy
+    timeout makes a second writer wait instead of immediately erroring with
+    "database is locked". isolation_level=None means we control transactions
+    explicitly with BEGIN/COMMIT so every write is atomic.
+    """
     os.makedirs(DATA_DIR, exist_ok=True)
-    return sqlite3.connect(DB_PATH, isolation_level=None, timeout=10)
+    conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
 
 def migrate():
     """Create or upgrade the database to SCHEMA_VERSION. Safe to run every start."""
@@ -80,6 +231,20 @@ def migrate():
             c.execute("BEGIN IMMEDIATE")
             c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
             c.execute("COMMIT")
+            current = 3
+        if current < 4:
+            # Per-record revision tracking: a small side table records the
+            # high-water mark for each editable record so single-record reads
+            # and conflict checks do not have to parse the whole state blob.
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("CREATE TABLE IF NOT EXISTS record_rev (collection TEXT NOT NULL, record_id TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (collection, record_id))")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_record_rev_updated ON record_rev(updated_at)")
+            # Backfill per-record revisions from the current state blob so
+            # existing records behave as if they were always tracked.
+            _backfill_record_revs(c)
+            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            c.execute("COMMIT")
+            current = 4
     finally:
         c.close()
 
@@ -115,18 +280,214 @@ def summarize(old, new):
         if bits: parts.append("%s: %s" % (label, ", ".join(bits)))
     return "; ".join(parts) or "settings only"
 
-def save_state(base_rev, state, workstation="unknown", who=""):
+_MISSING = object()
+
+class StateMergeConflict(Exception):
+    """Raised when both clients changed the same value differently."""
+
+def _same_value(left, right):
+    if left is _MISSING or right is _MISSING:
+        return left is right
+    return left == right
+
+def _merge_value(base, submitted, current, path):
+    """Three-way merge one JSON value, rejecting divergent edits."""
+    if _same_value(submitted, base):
+        return current
+    if _same_value(current, base) or _same_value(current, submitted):
+        return submitted
+    if all(isinstance(value, dict) for value in (base, submitted, current)):
+        merged = {}
+        for key in set(base) | set(submitted) | set(current):
+            value = _merge_value(
+                base.get(key, _MISSING),
+                submitted.get(key, _MISSING),
+                current.get(key, _MISSING),
+                path + "." + key,
+            )
+            if value is not _MISSING:
+                merged[key] = value
+        return merged
+    raise StateMergeConflict(path)
+
+def _id_map(records):
+    return {
+        record["id"]: record
+        for record in records
+        if isinstance(record, dict) and isinstance(record.get("id"), str)
+    }
+
+def _allocate_merged_id(collection, current, submitted):
+    seq_key = COLLECTION_SEQ_KEY[collection]
+    prefix = RECORD_PREFIXES[collection]
+    counters = []
+    for state in (current, submitted):
+        seq = state.get("seq", {})
+        value = seq.get(seq_key, 1000) if isinstance(seq, dict) else 1000
+        counters.append(value if isinstance(value, int) and value >= 0 else 1000)
+    for state in (current, submitted):
+        for record in state.get(collection, []):
+            if isinstance(record, dict):
+                record_id = record.get("id")
+                if isinstance(record_id, str) and record_id.startswith(prefix):
+                    try:
+                        counters.append(int(record_id[len(prefix):]))
+                    except ValueError:
+                        pass
+    candidate = max(counters) + 1
+    used = {
+        record.get("id")
+        for state in (current, submitted)
+        for record in state.get(collection, [])
+        if isinstance(record, dict)
+    }
+    while prefix + str(candidate) in used:
+        candidate += 1
+    seq = submitted.setdefault("seq", {})
+    if isinstance(seq, dict):
+        seq[seq_key] = max(seq.get(seq_key, 1000), candidate)
+    return prefix + str(candidate)
+
+def _remap_reference_values(value, id_remaps):
+    if isinstance(value, dict):
+        for key, child in list(value.items()):
+            if key == "id" or key.endswith("Id"):
+                if isinstance(child, str) and child in id_remaps:
+                    value[key] = id_remaps[child]
+                else:
+                    _remap_reference_values(child, id_remaps)
+            else:
+                _remap_reference_values(child, id_remaps)
+    elif isinstance(value, list):
+        for child in value:
+            _remap_reference_values(child, id_remaps)
+
+def _merge_records(collection, base, submitted, current):
+    base_by_id = _id_map(base)
+    submitted_by_id = _id_map(submitted)
+    current_by_id = _id_map(current)
+    merged = [json.loads(json.dumps(record)) for record in current]
+    merged_by_id = _id_map(merged)
+    for record_id in set(base_by_id) | set(submitted_by_id):
+        before = base_by_id.get(record_id, _MISSING)
+        incoming = submitted_by_id.get(record_id, _MISSING)
+        if _same_value(before, incoming):
+            continue
+        saved = current_by_id.get(record_id, _MISSING)
+        if _same_value(saved, before):
+            if incoming is _MISSING:
+                merged = [record for record in merged if record.get("id") != record_id]
+                merged_by_id.pop(record_id, None)
+            elif record_id in merged_by_id:
+                index = next(
+                    i for i, record in enumerate(merged)
+                    if record.get("id") == record_id
+                )
+                merged[index] = json.loads(json.dumps(incoming))
+                merged_by_id[record_id] = merged[index]
+            else:
+                added = json.loads(json.dumps(incoming))
+                merged.append(added)
+                merged_by_id[record_id] = added
+        elif _same_value(saved, incoming):
+            continue
+        else:
+            raise StateMergeConflict("%s:%s" % (collection, record_id))
+    return merged
+
+def _merge_states(base, submitted, current):
+    """Merge independent record edits from a stale client into current state."""
+    incoming = json.loads(json.dumps(submitted))
+    base = base if isinstance(base, dict) else {}
+    id_remaps = {}
+    for collection in RECORD_COLLECTIONS:
+        base_ids = _id_map(base.get(collection, []))
+        incoming_records = incoming.get(collection, [])
+        current_ids = _id_map(current.get(collection, []))
+        for record in incoming_records:
+            if not isinstance(record, dict):
+                continue
+            record_id = record.get("id")
+            saved = current_ids.get(record_id)
+            if (
+                isinstance(record_id, str)
+                and record_id not in base_ids
+                and saved is not None
+                and not _same_value(record, saved)
+            ):
+                id_remaps[record_id] = _allocate_merged_id(
+                    collection, current, incoming
+                )
+                record["id"] = id_remaps[record_id]
+    if id_remaps:
+        _remap_reference_values(incoming, id_remaps)
+
+    merged = {}
+    for key in set(base) | set(incoming) | set(current):
+        if key == "rev":
+            continue
+        if key in RECORD_COLLECTIONS:
+            merged[key] = _merge_records(
+                key,
+                base.get(key, []),
+                incoming.get(key, []),
+                current.get(key, []),
+            )
+        elif key == "seq":
+            base_seq = base.get(key, {})
+            incoming_seq = incoming.get(key, {})
+            current_seq = current.get(key, {})
+            values = {}
+            for name in set(base_seq) | set(incoming_seq) | set(current_seq):
+                before = base_seq.get(name, _MISSING)
+                wanted = incoming_seq.get(name, _MISSING)
+                saved = current_seq.get(name, _MISSING)
+                if all(
+                    isinstance(value, int)
+                    for value in (before, wanted, saved)
+                ):
+                    values[name] = max(before, wanted, saved)
+                else:
+                    value = _merge_value(
+                        before, wanted, saved, "seq." + name
+                    )
+                    if value is not _MISSING:
+                        values[name] = value
+            merged[key] = values
+        else:
+            value = _merge_value(
+                base.get(key, _MISSING),
+                incoming.get(key, _MISSING),
+                current.get(key, _MISSING),
+                key,
+            )
+            if value is not _MISSING:
+                merged[key] = value
+    return merged
+
+def save_state(base_rev, state, workstation="unknown", who="", base_state=None):
     # Compare-and-save: accepting only the revision a client actually read
     # prevents one workstation from silently replacing another's newer edits.
+    # When a base snapshot is supplied, merge independent edits instead.
     c = dbconn()
     try:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT revision, state_json FROM app_state WHERE id=1").fetchone()
         current = row[0] if row else 0
-        if current != base_rev:
+        if current != base_rev and (
+            not isinstance(base_state, dict) or base_rev > current
+        ):
             c.execute("ROLLBACK")
             return False, current
         old = json.loads(row[1]) if row else None
+        if current != base_rev:
+            try:
+                state = _merge_states(base_state, state, old)
+            except StateMergeConflict:
+                c.execute("ROLLBACK")
+                return False, current
+        else:
+            state = json.loads(json.dumps(state))
         newrev = current + 1
         state["rev"] = newrev
         ts = now()
@@ -1072,10 +1433,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             who = who[:40]
             if not isinstance(state, dict) or not isinstance(state.get("inmates"), list):
                 raise ValueError("invalid state")
-            ok, rev = save_state(base_rev, state, self.client_address[0], who)
+            base_state = payload.get("baseState")
+            if base_state is not None and not isinstance(base_state, dict):
+                raise ValueError("invalid base state")
+            ok, rev = save_state(
+                base_rev, state, self.client_address[0], who, base_state
+            )
             if not ok:
                 self.send_json(409, {"ok": False, "rev": rev, "error": "CONFLICT"}); return
-            self.send_json(200, {"ok": True, "rev": rev})
+            saved_rev, saved_state = load_state()
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "rev": saved_rev,
+                    "state": saved_state,
+                    "merged": rev > base_rev + 1,
+                },
+            )
         except Exception as e:
             self.send_json(400, {"ok": False, "error": str(e)})
 

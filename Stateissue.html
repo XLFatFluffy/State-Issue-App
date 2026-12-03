@@ -1899,7 +1899,7 @@
           };
         }
         var showCompletedRem = false;
-        var APP_VERSION = "3.3.2",
+        var APP_VERSION = "3.4.0",
           lastReport = null;
         var KEY = "stateIssueData",
           KEYP = "stateIssueData_prev",
@@ -1948,7 +1948,10 @@
           loadNote = "",
           freshInstall = false,
           hostBackupLatest = null;
-        var serverRev = SERVER_BOOTSTRAP.rev || 0,
+        var serverState = SERVER_BOOTSTRAP.state
+            ? JSON.parse(JSON.stringify(SERVER_BOOTSTRAP.state))
+            : null,
+          serverRev = SERVER_BOOTSTRAP.rev || 0,
           saveBusy = false,
           saveAgain = false;
         var offlinePending = false,
@@ -2389,6 +2392,7 @@
             db.rev = nextRev;
             var payload = JSON.stringify({
               baseRev: serverRev,
+              baseState: serverState,
               state: db,
               who: displayName(),
             });
@@ -2406,17 +2410,25 @@
                 return r.json();
               })
               .then(function (res) {
-                serverRev = res.rev || nextRev;
-                db.rev = serverRev;
                 offlinePending = false;
-                persistLocalCopy(false);
-                setSaved(true);
                 saveBusy = false;
-                loadTodayActivity();
                 if (saveAgain) {
                   saveBusy = true;
                   send();
+                  return;
                 }
+                serverRev = res.rev || nextRev;
+                if (res.state) {
+                  serverState = JSON.parse(JSON.stringify(res.state));
+                  if (res.merged) {
+                    db = fixupSafe(JSON.parse(JSON.stringify(res.state)));
+                    renderAll();
+                  }
+                }
+                db.rev = serverRev;
+                persistLocalCopy(false);
+                setSaved(true);
+                loadTodayActivity();
               })
               .catch(function (err) {
                 saveBusy = false;
@@ -2444,7 +2456,7 @@
                 }
                 if (err.message === "CONFLICT") {
                   alert(
-                    "This State Issue data was changed on another computer. Your latest change was not saved. The current server data will be loaded when you reopen State Issue.",
+                    "This record was changed on another computer before your save. Your change was not saved. Reload State Issue, review the current record, and re-enter your change if needed.",
                   );
                 }
               });
@@ -2514,6 +2526,7 @@
               if (!res || !res.state || res.rev <= serverRev || isEditing())
                 return;
               serverRev = res.rev;
+              serverState = JSON.parse(JSON.stringify(res.state));
               db = fixupSafe(JSON.parse(JSON.stringify(res.state)));
               db.rev = serverRev;
               renderAll();
@@ -8355,6 +8368,7 @@
             throw new Error("The server returned an invalid feedback response.");
           }
           serverRev = res.rev;
+          serverState = JSON.parse(JSON.stringify(res.state));
           db = fixupSafe(JSON.parse(JSON.stringify(res.state)));
           db.rev = serverRev;
           persistLocalCopy(false);
@@ -9011,6 +9025,7 @@
               if (!result.state || typeof result.rev !== "number")
                 throw new Error("The server returned an incomplete save confirmation.");
               serverRev = result.rev;
+              serverState = JSON.parse(JSON.stringify(result.state));
               db = fixupSafe(result.state);
               db.rev = serverRev;
               persistLocalCopy(false);
@@ -9193,6 +9208,7 @@
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
                     baseRev: latest.rev,
+                    baseState: latest.state,
                     state: state,
                     who: displayName(),
                   }),
@@ -9228,6 +9244,7 @@
               if (!res || !res.state || !res.message)
                 throw new Error("The server returned an incomplete save confirmation.");
               serverRev = res.rev;
+              serverState = JSON.parse(JSON.stringify(res.state));
               db = fixupSafe(res.state);
               db.rev = serverRev;
               offlinePending = false;

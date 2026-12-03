@@ -102,7 +102,7 @@ class T(unittest.TestCase):
             self.assertNotIn("10.9.50.171", updated_shortcut)
             self.assertNotIn("\n", updated_shortcut.replace("\r\n", ""))
 
-    def test_migrates_schema_v2_to_v3(self):
+    def test_migrates_schema_v2_to_current(self):
         c = sqlite3.connect(srv.DB_PATH)
         c.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
         c.commit()
@@ -113,7 +113,7 @@ class T(unittest.TestCase):
             "SELECT value FROM schema_meta WHERE key='schema_version'"
         ).fetchone()[0]
         c.close()
-        self.assertEqual(version, "3")
+        self.assertEqual(version, str(srv.SCHEMA_VERSION))
 
     def test_newer_database_refused(self):
         c = sqlite3.connect(srv.DB_PATH)
@@ -180,6 +180,59 @@ class T(unittest.TestCase):
         srv.save_state(rev, json.loads(json.dumps(st)), "a")
         ok, r = srv.save_state(rev, json.loads(json.dumps(st)), "b")
         self.assertFalse(ok); self.assertEqual(r, 1)
+
+    def test_stale_save_merges_changes_to_different_records(self):
+        rev, base = srv.load_state()
+        first = json.loads(json.dumps(base))
+        first["inmates"].append({"id": "i1001", "first": "One"})
+        self.assertTrue(srv.save_state(rev, first, "first")[0])
+
+        second = json.loads(json.dumps(base))
+        second["inmates"].append({"id": "i1002", "first": "Two"})
+        ok, saved_rev = srv.save_state(
+            rev, second, "second", base_state=base
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(saved_rev, 2)
+        state = srv.load_state()[1]
+        self.assertEqual(
+            {record["first"] for record in state["inmates"]},
+            {"One", "Two"},
+        )
+
+    def test_stale_save_still_rejects_divergent_edits_to_same_record(self):
+        rev, base = srv.load_state()
+        first = json.loads(json.dumps(base))
+        first["items"][0]["name"] = "First edit"
+        self.assertTrue(srv.save_state(rev, first, "first")[0])
+
+        second = json.loads(json.dumps(base))
+        second["items"][0]["name"] = "Second edit"
+        ok, current = srv.save_state(
+            rev, second, "second", base_state=base
+        )
+
+        self.assertFalse(ok)
+        self.assertEqual(current, 1)
+        self.assertEqual(srv.load_state()[1]["items"][0]["name"], "First edit")
+
+    def test_colliding_new_record_ids_are_reassigned_with_references(self):
+        rev, base = srv.load_state()
+        first = json.loads(json.dumps(base))
+        first["inmates"].append({"id": "i1001", "first": "First"})
+        self.assertTrue(srv.save_state(rev, first, "first")[0])
+
+        second = json.loads(json.dumps(base))
+        second["inmates"].append({"id": "i1001", "first": "Second"})
+        second["requests"].append({"id": "R1001", "inmateId": "i1001"})
+        ok, _ = srv.save_state(rev, second, "second", base_state=base)
+
+        self.assertTrue(ok)
+        _, state = srv.load_state()
+        inmates = {record["first"]: record["id"] for record in state["inmates"]}
+        self.assertEqual(inmates, {"First": "i1001", "Second": "i1002"})
+        self.assertEqual(state["requests"][0]["inmateId"], "i1002")
 
     def test_concurrent_writers_only_one_wins(self):
         rev, st = srv.load_state()
@@ -673,6 +726,47 @@ class T(unittest.TestCase):
         self.assertEqual(body["state"]["requests"][0]["id"], "R1001")
         self.assertEqual(body["state"]["requestItems"][0]["requestId"], "R1001")
         self.assertEqual(body["rev"], body["state"]["rev"])
+
+    def test_http_post_merges_stale_independent_record_changes(self):
+        import urllib.request
+        base = self._start_http_server()
+        rev, base_state = srv.load_state()
+        first = json.loads(json.dumps(base_state))
+        first["inmates"].append({"id": "i1001", "first": "One"})
+        first_request = urllib.request.Request(
+            base + "/api/state",
+            data=json.dumps({
+                "baseRev": rev,
+                "baseState": base_state,
+                "state": first,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(first_request, timeout=3) as response:
+            self.assertEqual(response.status, 200)
+
+        second = json.loads(json.dumps(base_state))
+        second["inmates"].append({"id": "i1002", "first": "Two"})
+        second_request = urllib.request.Request(
+            base + "/api/state",
+            data=json.dumps({
+                "baseRev": rev,
+                "baseState": base_state,
+                "state": second,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(second_request, timeout=3) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        self.assertTrue(result["merged"])
+        self.assertEqual(result["rev"], 2)
+        self.assertEqual(
+            {record["first"] for record in result["state"]["inmates"]},
+            {"One", "Two"},
+        )
 
     def test_http_post_rejects_invalid_state_shape(self):
         import urllib.request, urllib.error

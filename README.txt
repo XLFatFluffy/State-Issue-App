@@ -1,6 +1,9 @@
-STATE ISSUE 3.3.2
+STATE ISSUE 3.4.0
 Official operational release
 =============================
+
+Version 3.4.0 merges concurrent edits to different records automatically.
+Conflicting edits to the same record are still rejected to prevent lost work.
 
 State Issue is a browser-based application for tracking clothing and property
 requests, inventory, issue history, and staff messages. One Windows computer
