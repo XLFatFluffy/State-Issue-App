@@ -1,7 +1,8 @@
-STATE ISSUE 3.4.0
+STATE ISSUE 3.5.0
 Official operational release
 =============================
 
+Version 3.5.0 archives departed inmate records by departure month and year.
 Version 3.4.0 merges concurrent edits to different records automatically.
 Conflicting edits to the same record are still rejected to prevent lost work.
 
@@ -50,7 +51,8 @@ HOW IT WORKS
 - The server makes daily and monthly SQLite backups in the backups folder
   while it is running. Setup can create an additional on-demand SQLite backup
   in the same host folder; no routine backup file is downloaded to workstations.
-  Keep a separate copy on another secure device.
+  An optional Windows Task Scheduler task can copy verified daily snapshots to
+  a USB drive; see OPTIONAL USB BACKUP below.
 - The host's localhost browser tab can work offline after it has loaded the app.
   Pending changes are stored in that browser and sync when the server returns,
   unless a concurrent edit creates a reconnect conflict that needs review.
@@ -65,6 +67,10 @@ HOW IT WORKS
 FEATURES
 --------
 - Dashboard, inmate profiles, request review and fulfillment.
+- Departed inmates are archived by departure month and year with a complete
+  snapshot of their profile, requests and lines, issues and stock history,
+  reminders, comments, linked handoffs, and related feedback; active roster
+  removal no longer erases those archived records.
 - Dashboard priority queue for requests, stock alerts, and active handoffs;
   live inmate search (press / to focus); alphabetical inmate and inventory lists.
 - Unified prioritized work queue for pending requests, outstanding issues,
@@ -128,6 +134,51 @@ IMPORTANT LIMITATIONS
 - Automated tests cover the server, storage, HTTP behavior, and backup integrity.
   They do not replace manual testing of browser workflows or a verified restore.
 
+OPTIONAL USB BACKUP (WINDOWS 7)
+-------------------------------
+The app's automatic backups stay on the host. To keep a separate daily copy on
+a USB drive, use Windows Task Scheduler to run
+copy_daily_backup_to_usb.py. This is optional: State Issue does not require the
+USB drive, and a missing drive only makes the scheduled copy fail; the app
+continues working. The helper selects the newest dated daily snapshot, verifies
+it and the copied file, and keeps the newest 30 dated daily backups on the USB
+drive. If the newest snapshot fails verification, the copy task reports an
+error instead of silently using an older file. It does not copy or change the
+live database.
+
+1. When you have the USB drive, give it a stable drive letter and create a
+   dedicated folder on it, for example E:\StateIssueBackups. Replace E: below
+   with the drive letter Windows assigns to your flash drive.
+2. On the host, open Command Prompt and run `where python`. Use the full path
+   to python.exe shown there. If Python is not found, run SETUP_NEW_COMPUTER.bat
+   first.
+3. Open Task Scheduler from Start > Control Panel > Administrative Tools.
+   Select Create Basic Task, give it a name such as State Issue USB Backup,
+   and choose a Daily trigger at about 2:15 AM. This gives the running server's
+   hourly backup check time to create the new daily snapshot.
+4. Choose Start a program. Set Program/script to the full python.exe path from
+   step 2. Set Add arguments to:
+
+       "C:\State Issue\copy_daily_backup_to_usb.py" "E:\StateIssueBackups"
+
+   Replace C:\State Issue with the actual application folder. If
+   STATE_ISSUE_DATA points to a separate data folder, add its backups folder
+   as a third path, for example:
+
+       "C:\State Issue\copy_daily_backup_to_usb.py" "E:\StateIssueBackups" "D:\StateIssueData\backups"
+
+5. After creating the task, open its Properties and use the Windows account
+   that can access the USB drive. Select Run whether user is logged on or not
+   for unattended runs; Windows will ask for that account's password. If the
+   task cannot access the drive while logged off, select Run only when user is
+   logged on and keep that account signed in. In Settings, enable Run task as
+   soon as possible after a scheduled start is missed. Keep the flash drive
+   connected at the scheduled time.
+6. With the drive connected, right-click the task and select Run. Confirm that
+   a `daily_YYYY-MM-DD.db` file appears in the USB folder. Task Scheduler shows
+   a failure if the drive or source backup is unavailable; this does not stop
+   or affect State Issue.
+
 TESTING
 -------
 Run from the project folder:
@@ -144,6 +195,7 @@ ADMIN_GUIDE.txt                     Administrator operations and recovery.
 CONNECT_AND_TROUBLESHOOT.txt        Connection steps and network diagnostics.
 Stateissue.html                     Browser application.
 server.py                           HTTP server, SQLite storage, audit, backups.
+copy_daily_backup_to_usb.py         Optional verified daily backup copy for USB.
 seed.json                           Initial data for a new database.
 sw.js                               Host-browser offline application shell.
 test_server.py                      Automated server and data-handling tests.

@@ -1,4 +1,4 @@
-STATE ISSUE 3.4.0 — ADMINISTRATOR GUIDE
+STATE ISSUE 3.5.0 — ADMINISTRATOR GUIDE
 ========================================
 
 New requests are assigned unique request and item-line numbers by the shared
@@ -149,6 +149,11 @@ Routine staff workflows
 ------------------------
 - Keep inmate profiles and recorded sizes current. Check identity and source
   information before creating or changing an operational record.
+- When someone leaves, choose the actual departure date in the removal dialog.
+  The app removes them from the active roster and keeps a complete snapshot of
+  their profile and related records under Departed Archive by month and year.
+  Archived records remain part of the shared database, backups, and JSON
+  exports; handle them as sensitive operational data.
 - Review each request and decide its item lines. Record reasons when needed.
   Issue only approved quantities through the app's issue workflow; use partial
   fulfillment when only part of a request can be supplied.
@@ -198,7 +203,10 @@ The running server creates:
 Automatic and on-demand host backups are on the same computer as the database.
 At least daily, copy a recent backup to a separate approved, secure device or
 location. Keep the copy protected from unauthorized access, loss, and
-ransomware. Do not store production data or backups in the source repository.
+ransomware. The optional Windows 7 Task Scheduler setup for copying daily
+snapshots to a USB drive is in README.txt. The scheduled copy is separate from
+the app and is not required for the server to run. Do not store production data
+or backups in the source repository.
 
 Verify a backup
 ---------------

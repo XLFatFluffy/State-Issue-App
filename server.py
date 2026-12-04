@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-State Issue server, version 3.4.0
+State Issue server, version 3.5.0
 - Python standard library only (Python 3.8 or newer)
 - SQLite database with a schema version and a migration step
 - Serves the State Issue web application to computers on the local network
@@ -16,8 +16,8 @@ Set STATE_ISSUE_DATA to put the database and backups in another folder.
 import http.server, socketserver, sqlite3, json, os, socket, webbrowser, threading, time, datetime
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "3.4.0"
-SCHEMA_VERSION = 4
+APP_VERSION = "3.5.0"
+SCHEMA_VERSION = 5
 AUDIT_KEEP_DAYS = 7
 # Keep program files separate from the database location so the server can
 # continue using a chosen data folder without moving the application itself.
@@ -40,12 +40,12 @@ TRACKED = [
     ("txns", "stock changes"), ("items", "item setup"),
     ("reminders", "reminders"), ("inventoryChecks", "inventory checks"),
     ("messages", "work queue items"), ("comments", "comments"),
-    ("feedback", "feedback reports"),
+    ("feedback", "feedback reports"), ("archive", "departed inmate records"),
 ]
 # Collections whose records are editable and carry a per-record `rev`.
 RECORD_COLLECTIONS = (
     "inmates", "requests", "requestItems", "issues", "txns", "reminders",
-    "inventoryChecks", "messages", "comments", "feedback", "items",
+    "inventoryChecks", "messages", "comments", "feedback", "items", "archive",
 )
 # seq_counter key used by fixup_state for each record collection.
 COLLECTION_SEQ_KEY = {
@@ -53,12 +53,14 @@ COLLECTION_SEQ_KEY = {
     "issues": "issue", "txns": "txn", "reminders": "reminder",
     "inventoryChecks": "inventoryCheck", "messages": "message",
     "comments": "comment", "feedback": "feedback", "items": "item",
+    "archive": "archive",
 }
 # ID prefix used to build record IDs for each collection.
 RECORD_PREFIXES = {
     "inmates": "i", "requests": "R", "requestItems": "RI", "issues": "I",
     "txns": "T", "reminders": "RM", "inventoryChecks": "IC", "messages": "M",
     "comments": "C", "feedback": "F", "items": "item",
+    "archive": "A",
 }
 
 def now():
@@ -229,7 +231,7 @@ def migrate():
             current = 2
         if current < 3:
             c.execute("BEGIN IMMEDIATE")
-            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", ("3",))
             c.execute("COMMIT")
             current = 3
         if current < 4:
@@ -242,9 +244,15 @@ def migrate():
             # Backfill per-record revisions from the current state blob so
             # existing records behave as if they were always tracked.
             _backfill_record_revs(c)
-            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", ("4",))
             c.execute("COMMIT")
             current = 4
+        if current < 5:
+            c.execute("BEGIN IMMEDIATE")
+            _backfill_record_revs(c)
+            c.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            c.execute("COMMIT")
+            current = 5
     finally:
         c.close()
 

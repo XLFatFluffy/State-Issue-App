@@ -1460,6 +1460,7 @@
       <button data-t="dashboard" class="on">Dashboard</button>
       <span class="nav-caption">Records</span>
       <button data-t="inmates">Inmates</button>
+      <button data-t="departed">Departed Archive</button>
       <button data-t="requests">Requests</button>
       <button data-t="issueLists">Issue Lists</button>
       <button data-t="inventory">Inventory</button>
@@ -1529,6 +1530,16 @@
           </button>
         </div>
         <div id="inmateResults"></div>
+      </section>
+
+      <section id="departed">
+        <h2>Departed Inmate Archive</h2>
+        <p class="note">
+          Records are grouped by the departure date entered when an inmate is
+          removed from the active roster. Archived records remain in backups
+          and JSON exports.
+        </p>
+        <div id="departedArchive"></div>
       </section>
 
       <section id="requests">
@@ -1899,7 +1910,7 @@
           };
         }
         var showCompletedRem = false;
-        var APP_VERSION = "3.4.0",
+        var APP_VERSION = "3.5.0",
           lastReport = null;
         var KEY = "stateIssueData",
           KEYP = "stateIssueData_prev",
@@ -1991,6 +2002,7 @@
         }
         var COLL = [
           "inmates",
+          "archive",
           "requests",
           "requestItems",
           "issues",
@@ -2115,6 +2127,7 @@
               },
             ],
             inmates: [],
+            archive: [],
             requests: [],
             requestItems: [],
             issues: [],
@@ -2143,7 +2156,94 @@
             Array.isArray(d.issues)
           );
         }
-        /* Erase an inmate's personal data. Issue records and inventory stay (without name/MDOC link). */
+        function emptyArchivedRecords() {
+          return {
+            requests: [],
+            requestItems: [],
+            issues: [],
+            txns: [],
+            reminders: [],
+            comments: [],
+            messages: [],
+            feedback: [],
+          };
+        }
+        function cloneRecords(records) {
+          return JSON.parse(JSON.stringify(records));
+        }
+        function archiveInmateData(d, inmate, leftDate) {
+          var requests = d.requests.filter(function (record) {
+              return record.inmateId === inmate.id;
+            }),
+            requestIds = requests.map(function (record) {
+              return record.id;
+            }),
+            issues = d.issues.filter(function (record) {
+              return record.inmateId === inmate.id;
+            }),
+            issueIds = issues.map(function (record) {
+              return record.id;
+            }),
+            messages = d.messages.filter(function (message) {
+              return (message.links || []).some(function (link) {
+                return (
+                  (link.type === "inmate" && link.id === inmate.id) ||
+                  (link.type === "request" &&
+                    requestIds.indexOf(link.id) > -1)
+                );
+              });
+            }),
+            messageIds = messages.map(function (record) {
+              return record.id;
+            }),
+            records = {
+              requests: cloneRecords(requests),
+              requestItems: cloneRecords(
+                d.requestItems.filter(function (record) {
+                  return requestIds.indexOf(record.requestId) > -1;
+                }),
+              ),
+              issues: cloneRecords(issues),
+              txns: cloneRecords(
+                d.txns.filter(function (record) {
+                  return issueIds.indexOf(record.issueId) > -1;
+                }),
+              ),
+              reminders: cloneRecords(
+                d.reminders.filter(function (record) {
+                  return record.inmateId === inmate.id;
+                }),
+              ),
+              comments: cloneRecords(
+                d.comments.filter(function (record) {
+                  return (
+                    (record.parentType === "inmate" &&
+                      record.parentId === inmate.id) ||
+                    (record.parentType === "request" &&
+                      requestIds.indexOf(record.parentId) > -1) ||
+                    (record.parentType === "issue" &&
+                      issueIds.indexOf(record.parentId) > -1) ||
+                    (record.parentType === "message" &&
+                      messageIds.indexOf(record.parentId) > -1)
+                  );
+                }),
+              ),
+              messages: cloneRecords(messages),
+              feedback: cloneRecords(
+                d.feedback.filter(function (record) {
+                  return requestIds.indexOf(record.requestId) > -1;
+                }),
+              ),
+            };
+          d.archive.push({
+            id: "A" + next("archive"),
+            leftDate: leftDate,
+            removedAt: iso(),
+            inmate: cloneRecords(inmate),
+            records: records,
+          });
+        }
+        /* Remove an inmate's active records after preserving a complete archive snapshot. */
         function purgeInmateData(d, id) {
           var rids = d.requests
             .filter(function (r) {
@@ -2182,14 +2282,38 @@
                 .replace(/MDOC\s+\S+/gi, "removed inmate");
           });
         }
-        /* Older data had an Archive of departed inmates. Archive no longer exists: erase it. */
         function migrateArchive(d) {
-          if (Array.isArray(d.archive) && d.archive.length) {
-            d.archive.forEach(function (a) {
-              purgeInmateData(d, a.id);
-            });
-          }
-          delete d.archive;
+          if (!Array.isArray(d.archive)) d.archive = [];
+          d.archive = d.archive.map(function (entry) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry))
+              return entry;
+            var oldDateValue =
+              entry.leftDate ||
+              entry.departedAt ||
+              entry.dateRemoved ||
+              entry.removedAt ||
+              entry.archivedAt ||
+              "",
+              oldDate =
+                typeof oldDateValue === "string"
+                  ? oldDateValue.slice(0, 10)
+                  : "";
+            if (!entry.inmate) {
+              return {
+                id: entry.archiveId || entry.id || "A" + next("archive"),
+                leftDate: oldDate,
+                removedAt: entry.removedAt || "",
+                inmate: entry,
+                records: emptyArchivedRecords(),
+              };
+            }
+            if (!entry.id) entry.id = "A" + next("archive");
+            if (typeof entry.leftDate !== "string" || !entry.leftDate)
+              entry.leftDate = oldDate;
+            if (!entry.records || typeof entry.records !== "object")
+              entry.records = emptyArchivedRecords();
+            return entry;
+          });
           delete d.deletions;
         }
         function fixup(d) {
@@ -2251,6 +2375,7 @@
           });
           var sequenceSources = {
             inmate: { collection: "inmates", prefix: "i" },
+            archive: { collection: "archive", prefix: "A" },
             request: { collection: "requests", prefix: "R" },
             issue: { collection: "issues", prefix: "I" },
             txn: { collection: "txns", prefix: "T" },
@@ -3177,6 +3302,97 @@
             },
           );
         }
+        function renderDeparted() {
+          var entries = db.archive
+              .filter(function (entry) {
+                return entry && typeof entry === "object" && entry.inmate;
+              })
+              .slice()
+              .sort(function (a, b) {
+                return (b.leftDate || "").localeCompare(a.leftDate || "");
+              }),
+            groups = Object.create(null);
+          entries.forEach(function (entry) {
+            var key = isDate(entry.leftDate)
+              ? entry.leftDate.slice(0, 7)
+              : "undated";
+            if (!groups[key]) groups[key] = [];
+            groups[key].push(entry);
+          });
+          var months = Object.keys(groups).sort(function (a, b) {
+            if (a === "undated") return 1;
+            if (b === "undated") return -1;
+            return b.localeCompare(a);
+          });
+          if (!months.length) {
+            $("departedArchive").innerHTML =
+              '<div class="empty">No departed inmates have been archived.</div>';
+            return;
+          }
+          $("departedArchive").innerHTML = months
+            .map(function (monthKey, index) {
+              var heading = "Date not recorded";
+              if (monthKey !== "undated") {
+                var parts = monthKey.split("-");
+                heading =
+                  new Date(+parts[0], +parts[1] - 1, 1).toLocaleString(
+                    undefined,
+                    { month: "long" },
+                  ) +
+                  " " +
+                  parts[0];
+              }
+              return (
+                '<details class="card departed-month"' +
+                (index === 0 ? " open" : "") +
+                '><summary style="cursor:pointer;font-weight:600">' +
+                esc(heading) +
+                " · " +
+                groups[monthKey].length +
+                (groups[monthKey].length === 1 ? " inmate" : " inmates") +
+                "</summary>" +
+                groups[monthKey]
+                  .map(function (entry) {
+                    var inmate = entry.inmate,
+                      name =
+                        (inmate.last || "") +
+                        (inmate.last && inmate.first ? ", " : "") +
+                        (inmate.first || "Name not recorded"),
+                      records = entry.records || {},
+                      counts = Object.keys(records)
+                        .filter(function (key) {
+                          return Array.isArray(records[key]) && records[key].length;
+                        })
+                        .map(function (key) {
+                          return records[key].length + " " + key;
+                        }),
+                      date = isDate(entry.leftDate)
+                        ? fmt(entry.leftDate)
+                        : "Date not recorded";
+                    return (
+                      '<details class="card"><summary style="cursor:pointer;font-weight:600">' +
+                      esc(name) +
+                      (inmate.mdoc ? " · MDOC " + esc(inmate.mdoc) : "") +
+                      " · Left " +
+                      esc(date) +
+                      "</summary><p class=\"note\">" +
+                      (counts.length
+                        ? esc(counts.join(" · "))
+                        : "No related records were available in this archive entry.") +
+                      (entry.removedAt
+                        ? " · Archived " + esc(fmtDateTime(entry.removedAt))
+                        : "") +
+                      '</p><details><summary style="cursor:pointer">Open complete archived record</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:70vh;overflow:auto">' +
+                      esc(JSON.stringify(entry, null, 2)) +
+                      "</pre></details></details>"
+                    );
+                  })
+                  .join("") +
+                "</details>"
+              );
+            })
+            .join("");
+        }
         $("go").onclick = function () {
           clearTimeout(inmateSearchTimer);
           renderInmates();
@@ -3753,20 +3969,29 @@
                 esc(i.notes || "(none written)") +
                 "</div>"
               : "") +
-              '<p><b>His name, MDOC number, sizes, notes, requests and reminders will be permanently erased.</b></p><p>What was issued to him stays in the issue history, reports and inventory, but is no longer linked to his name. This cannot be undone.</p><div class="row" style="margin-top:18px"><button class="btn red" id="doRemove">REMOVE FROM ROSTER</button><button class="btn grey" onclick="closeModal()">CANCEL</button></div>',
+              '<p>Choose the date he left. His profile and related requests, issues, reminders, comments, and linked handoffs will be kept in the Departed Archive, grouped by month and year. Active roster records will be cleared as before.</p><label>Departure date<input type="date" id="leftDate" value="' +
+              today() +
+              '"></label><div class="row" style="margin-top:18px"><button class="btn red" id="doRemove">ARCHIVE &amp; REMOVE FROM ROSTER</button><button class="btn grey" onclick="closeModal()">CANCEL</button></div>',
           );
           $("doRemove").onclick = function () {
+            var leftDate = $("leftDate").value;
+            if (!isDate(leftDate)) {
+              toast("Enter a valid departure date.", true);
+              return;
+            }
             if (
               !confirm(
-                "Remove " +
+                "Archive and remove " +
                   i.first +
                   " " +
                   i.last +
-                  " and ERASE his personal information?\n\n" +
+                  " from the active roster?\n\n" +
                   (i.hasProperty
                     ? "REMINDER: HE HAS STORED PROPERTY.\n\n"
                     : "") +
-                  "Issued items stay in the books. This cannot be undone.",
+                  "His full record snapshot will be kept under " +
+                  fmt(leftDate) +
+                  " in the Departed Archive.",
               )
             )
               return;
@@ -3776,6 +4001,7 @@
                   return x.id === id;
                 });
                 if (idx < 0) throw new Error("gone");
+                archiveInmateData(db, db.inmates[idx], leftDate);
                 db.inmates.splice(idx, 1);
                 purgeInmateData(db, id);
               })
@@ -3783,7 +4009,7 @@
               return;
             closeModal();
             renderAll();
-            toast("Inmate removed. Issue records kept for the books.");
+            toast("Inmate archived and removed from the active roster.");
           };
         };
 
@@ -9280,6 +9506,7 @@
           renderDashboard();
           renderMessages();
           renderInmates();
+          renderDeparted();
           renderRequests();
           renderIssueLists();
           renderInventory();

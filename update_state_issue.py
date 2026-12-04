@@ -30,6 +30,7 @@ UPDATE_FILES = (
     "UNINSTALL_STATE_ISSUE_SERVICE.bat",
     "UPDATE_STATE_ISSUE.bat",
     "VERIFY_BACKUP.bat",
+    "copy_daily_backup_to_usb.py",
     "seed.json",
     "server.py",
     "sw.js",

@@ -14,6 +14,11 @@ updater_spec = importlib.util.spec_from_file_location(
 )
 updater = importlib.util.module_from_spec(updater_spec)
 updater_spec.loader.exec_module(updater)
+usb_backup_spec = importlib.util.spec_from_file_location(
+    "state_issue_usb_backup", os.path.join(HERE, "copy_daily_backup_to_usb.py")
+)
+usb_backup = importlib.util.module_from_spec(usb_backup_spec)
+usb_backup_spec.loader.exec_module(usb_backup)
 
 class T(unittest.TestCase):
     """Server tests use an isolated database and never touch live application data."""
@@ -31,9 +36,10 @@ class T(unittest.TestCase):
     def test_seed_file_exists_and_has_required_initial_state(self):
         with open(srv.SEED_PATH, "r", encoding="utf-8") as f:
             seed = json.load(f)
-        for key in ("inmates", "requests", "requestItems", "issues", "txns", "items", "reminders", "inventoryChecks", "feedback", "settings"):
+        for key in ("inmates", "archive", "requests", "requestItems", "issues", "txns", "items", "reminders", "inventoryChecks", "feedback", "settings"):
             self.assertIn(key, seed)
         self.assertIsInstance(seed["inmates"], list)
+        self.assertIsInstance(seed["archive"], list)
         self.assertIsInstance(seed["items"], list)
         self.assertTrue(any(item.get("id") == "pants" for item in seed["items"]))
 
@@ -102,6 +108,9 @@ class T(unittest.TestCase):
             self.assertNotIn("10.9.50.171", updated_shortcut)
             self.assertNotIn("\n", updated_shortcut.replace("\r\n", ""))
 
+    def test_updater_includes_optional_usb_backup_helper(self):
+        self.assertIn("copy_daily_backup_to_usb.py", updater.UPDATE_FILES)
+
     def test_migrates_schema_v2_to_current(self):
         c = sqlite3.connect(srv.DB_PATH)
         c.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
@@ -114,6 +123,24 @@ class T(unittest.TestCase):
         ).fetchone()[0]
         c.close()
         self.assertEqual(version, str(srv.SCHEMA_VERSION))
+
+    def test_schema_v5_backfills_archive_record_revisions(self):
+        c = sqlite3.connect(srv.DB_PATH)
+        state = json.loads(
+            c.execute("SELECT state_json FROM app_state WHERE id=1").fetchone()[0]
+        )
+        state["archive"] = [{"id": "A1001", "inmate": {"id": "i1001"}}]
+        c.execute(
+            "UPDATE app_state SET state_json=? WHERE id=1",
+            (json.dumps(state),),
+        )
+        c.execute("UPDATE schema_meta SET value='4' WHERE key='schema_version'")
+        c.commit()
+        c.close()
+
+        srv.migrate()
+
+        self.assertEqual(srv.record_rev("archive", "A1001"), 0)
 
     def test_newer_database_refused(self):
         c = sqlite3.connect(srv.DB_PATH)
@@ -199,6 +226,30 @@ class T(unittest.TestCase):
         self.assertEqual(
             {record["first"] for record in state["inmates"]},
             {"One", "Two"},
+        )
+
+    def test_stale_save_merges_different_departed_archive_entries(self):
+        rev, base = srv.load_state()
+        first = json.loads(json.dumps(base))
+        first["archive"].append(
+            {"id": "A1001", "leftDate": "2026-10-12", "inmate": {"id": "i1"}}
+        )
+        self.assertTrue(srv.save_state(rev, first, "first")[0])
+
+        second = json.loads(json.dumps(base))
+        second["archive"].append(
+            {"id": "A1002", "leftDate": "2026-11-03", "inmate": {"id": "i2"}}
+        )
+        ok, saved_rev = srv.save_state(
+            rev, second, "second", base_state=base
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(saved_rev, 2)
+        state = srv.load_state()[1]
+        self.assertEqual(
+            {record["id"] for record in state["archive"]},
+            {"A1001", "A1002"},
         )
 
     def test_stale_save_still_rejects_divergent_edits_to_same_record(self):
@@ -1031,6 +1082,100 @@ class T(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(state))["seq"]["inventoryCheck"], 1001)
 
 
+class UsbBackupTests(unittest.TestCase):
+    def create_database(self, path, value):
+        connection = sqlite3.connect(path)
+        connection.execute("CREATE TABLE sample (value TEXT)")
+        connection.execute("INSERT INTO sample VALUES (?)", (value,))
+        connection.commit()
+        connection.close()
+
+    def test_copies_and_verifies_newest_daily_backup(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_dir = os.path.join(root, "backups")
+            destination_dir = os.path.join(root, "usb")
+            os.makedirs(source_dir)
+            os.makedirs(destination_dir)
+            self.create_database(
+                os.path.join(source_dir, "daily_2026-12-01.db"), "older"
+            )
+            self.create_database(
+                os.path.join(source_dir, "daily_2026-12-02.db"), "newest"
+            )
+            self.create_database(
+                os.path.join(source_dir, "monthly_2026-12.db"), "monthly"
+            )
+
+            copied_path = usb_backup.copy_latest_daily_backup(
+                source_dir, destination_dir
+            )
+
+            self.assertEqual(os.path.basename(copied_path), "daily_2026-12-02.db")
+            usb_backup.verify_sqlite(copied_path)
+            copied = sqlite3.connect(copied_path)
+            self.assertEqual(
+                copied.execute("SELECT value FROM sample").fetchone()[0], "newest"
+            )
+            copied.close()
+
+    def test_unavailable_usb_folder_does_not_copy_or_modify_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_dir = os.path.join(root, "backups")
+            os.makedirs(source_dir)
+            source = os.path.join(source_dir, "daily_2026-12-02.db")
+            self.create_database(source, "source")
+            missing_destination = os.path.join(root, "missing-usb")
+
+            with self.assertRaises(FileNotFoundError):
+                usb_backup.copy_latest_daily_backup(source_dir, missing_destination)
+
+            self.assertTrue(os.path.isfile(source))
+            self.assertFalse(os.path.exists(missing_destination))
+
+    def test_invalid_backup_does_not_replace_existing_usb_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_dir = os.path.join(root, "backups")
+            destination_dir = os.path.join(root, "usb")
+            os.makedirs(source_dir)
+            os.makedirs(destination_dir)
+            source = os.path.join(source_dir, "daily_2026-12-02.db")
+            with open(source, "wb") as file:
+                file.write(b"not a database")
+            existing_copy = os.path.join(destination_dir, "daily_2026-12-02.db")
+            self.create_database(existing_copy, "keep")
+
+            with self.assertRaises(sqlite3.DatabaseError):
+                usb_backup.copy_latest_daily_backup(source_dir, destination_dir)
+
+            copied = sqlite3.connect(existing_copy)
+            self.assertEqual(
+                copied.execute("SELECT value FROM sample").fetchone()[0], "keep"
+            )
+            copied.close()
+
+    def test_retains_only_the_newest_30_usb_daily_backups(self):
+        with tempfile.TemporaryDirectory() as root:
+            source_dir = os.path.join(root, "backups")
+            destination_dir = os.path.join(root, "usb")
+            os.makedirs(source_dir)
+            os.makedirs(destination_dir)
+            for day in range(1, 32):
+                name = "daily_2026-01-%02d.db" % day
+                with open(os.path.join(destination_dir, name), "wb") as file:
+                    file.write(b"older copy")
+            self.create_database(
+                os.path.join(source_dir, "daily_2026-02-01.db"), "newest"
+            )
+
+            usb_backup.copy_latest_daily_backup(source_dir, destination_dir)
+
+            names = sorted(os.listdir(destination_dir))
+            self.assertEqual(len(names), 30)
+            self.assertNotIn("daily_2026-01-01.db", names)
+            self.assertNotIn("daily_2026-01-02.db", names)
+            self.assertIn("daily_2026-02-01.db", names)
+
+
 class ClientSourceChecks(unittest.TestCase):
     """Static client checks catch regressions not covered by server/API tests."""
 
@@ -1296,6 +1441,29 @@ class ClientSourceChecks(unittest.TestCase):
             worker = f.read()
         self.assertIn('var APP_VERSION = "' + srv.APP_VERSION + '"', self.html)
         self.assertIn("state-issue-shell-v" + srv.APP_VERSION, worker)
+
+    def test_departed_archive_keeps_snapshots_and_groups_by_departure_month(self):
+        compact = re.sub(r"\s+", "", self.html)
+        self.assertIn('buttondata-t="departed">DepartedArchive</button>', compact)
+        self.assertIn('<sectionid="departed">', compact)
+        self.assertIn("functionrenderDeparted(){", compact)
+        self.assertIn('varleftDate=$("leftDate").value;', compact)
+        self.assertIn("archiveInmateData(db,db.inmates[idx],leftDate)", compact)
+        for collection in (
+            "requests",
+            "requestItems",
+            "issues",
+            "txns",
+            "reminders",
+            "comments",
+            "messages",
+            "feedback",
+        ):
+            self.assertIn(collection + ":cloneRecords(", compact)
+        self.assertIn('entry.leftDate.slice(0,7)', compact)
+        self.assertIn('esc(JSON.stringify(entry,null,2))', compact)
+        self.assertNotIn("purgeInmateData(d,a.id)", compact)
+        self.assertNotIn("deleted.archive", compact)
 
     def test_readme_changelog_has_a_real_blank_line(self):
         with open(os.path.join(HERE, "README.txt"), "r", encoding="utf-8") as f:
