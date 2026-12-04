@@ -1,28 +1,13 @@
 STATE ISSUE 3.5.0
-Official operational release
-=============================
-
-Version 3.5.0 archives departed inmate records by departure month and year.
-Version 3.4.0 merges concurrent edits to different records automatically.
-Conflicting edits to the same record are still rejected to prevent lost work.
+=================
 
 State Issue is a browser-based application for tracking clothing and property
-requests, inventory, issue history, and staff messages. One Windows computer
-hosts the app and its shared database. Other computers connect to that host
-through a trusted local network or VPN.
-
-Version 3.3.2 saves new requests atomically on the shared server, preventing
-simultaneous workstations from reusing request numbers or overwriting each
-other's new requests. Update the host and reload each workstation; the existing
-LAN server and database remain in use. Version 3.3.1 groups Setup tools into
-collapsed sections and removes saved-change logs from the active database after
-seven days. Existing database backups may retain earlier log entries. Version
-3.3 adds three staff-set inmate
-review levels, color-coded profiles and requests, and a combined request
-activity timeline. Version 3.2 added message completion and deletion and shows
-linked messages on related records. Version 3.1 added the shared, structured
-feedback inbox in Setup. These features do not add user accounts, role-based
-permissions, or a security certification.
+requests, inventory, issue history, and staff messages. Version 3.5.0 archives
+departed inmate records by departure month and year. The shared server assigns
+new request numbers atomically; concurrent edits to different records can be
+merged, while conflicting edits to the same record are rejected to prevent
+lost work. One Windows computer hosts the app and shared database. Other
+computers connect to that host through a trusted local network or VPN.
 
 Project repository:
 https://github.com/XLFatFluffy/State-Issue-App
@@ -200,6 +185,7 @@ seed.json                           Initial data for a new database.
 sw.js                               Host-browser offline application shell.
 test_server.py                      Automated server and data-handling tests.
 windows_service.py                  Windows service host.
+update_state_issue.py               Validated download and rollback updater.
 SETUP_NEW_COMPUTER.bat              Host setup and pre-install checks.
 INSTALL_STATE_ISSUE_SERVICE.bat     Install/start the Windows service.
 UNINSTALL_STATE_ISSUE_SERVICE.bat   Remove the service; data is retained.
@@ -207,6 +193,8 @@ UPDATE_STATE_ISSUE.bat              Validated GitHub updater for the host.
 VERIFY_BACKUP.bat                   Read-only SQLite backup verification.
 START_STATE_ISSUE.bat               Open the app on the host via localhost.
 OPEN_STATE_ISSUE.bat                Open the app from a workstation.
+test-data/mock_state_issue_import.json
+                                    Synthetic legacy JSON restore fixture.
 
 DATA SAFETY
 -----------
